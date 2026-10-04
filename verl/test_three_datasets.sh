@@ -52,7 +52,7 @@ export MKL_NUM_THREADS="${EVAL_MKL_NUM_THREADS:-1}"
 export OPENBLAS_NUM_THREADS="${EVAL_OPENBLAS_NUM_THREADS:-1}"
 export NUMEXPR_NUM_THREADS="${EVAL_NUMEXPR_NUM_THREADS:-1}"
 
-# Evaluation hardware defaults; eval.sh exports the same knobs for normal use.
+# RTX PRO 6000 defaults; eval.sh exports the same knobs for normal use.
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 NUM_GPUS="${NUM_GPUS:-4}"
 IFS=',' read -r -a VISIBLE_GPU_IDS <<< "$CUDA_VISIBLE_DEVICES"

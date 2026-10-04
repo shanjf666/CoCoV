@@ -399,7 +399,7 @@ class RayPPOTrainer:
         else:
             raise NotImplementedError
         
-        if self.config.reward_model.reward_manager in ["ttrl", "truelabel_ttrl"]:
+        if self.config.reward_model.reward_manager in ["ttrl", "semantic_ttrl", "diversity_ttrl", "truelabel_ttrl", "delta_passk_ttrl"]:
             self.use_ttrl = True
             self.n_samples_per_prompt = self.config.reward_model.reward_kwargs.n_samples_per_prompt
             self.n_votes_per_prompt = self.config.reward_model.reward_kwargs.n_votes_per_prompt
@@ -411,28 +411,32 @@ class RayPPOTrainer:
         if self.two_stage_verify:
             self.two_stage_mode = getattr(self.config, 'two_stage_mode', 'greedy')  # 'greedy' or 'sampling'
             self.two_stage_n = getattr(self.config, 'two_stage_n', 4)  # N for sampling mode
-            self.two_stage_hc_max_candidates = getattr(self.config, 'two_stage_hc_max_candidates', 3)
-            self.two_stage_lc_max_candidates = getattr(self.config, 'two_stage_lc_max_candidates', 5)
+            self.two_stage_max_candidates = getattr(self.config, 'two_stage_max_candidates', 10)
+            self.two_stage_hc_max_candidates = getattr(self.config, 'two_stage_hc_max_candidates', 5)
+            self.two_stage_lc_max_candidates = getattr(self.config, 'two_stage_lc_max_candidates', self.two_stage_max_candidates)
             self.two_stage_max_new_tokens = getattr(self.config, 'two_stage_max_new_tokens', 2048)
             self.two_stage_fallback = getattr(self.config, 'two_stage_fallback', 'majority')  # 'majority' or 'penalize'
             self.two_stage_fallback_mode = getattr(self.config, 'two_stage_fallback_mode', 'no_update_second')  # 'no_update_second' or 'no_update_both'
             self.two_stage_micro_batch_size = getattr(self.config, 'two_stage_micro_batch_size', 0)  # 0 = auto
+            self.two_stage_temperature = getattr(self.config, 'two_stage_temperature', 0.2)
             self.two_stage_top_p = getattr(self.config, 'two_stage_top_p', 0.85)
 
             # Dynamic temperature settings
             self.two_stage_hc_temperature = getattr(self.config, 'two_stage_hc_temperature', 1.0)
             self.two_stage_lc_temperature = getattr(self.config, 'two_stage_lc_temperature', 0.6)
+            legacy_consistency_threshold = getattr(self.config, 'two_stage_consistency_threshold', 0.5)
             self.two_stage_high_consistency_threshold = getattr(
                 self.config,
                 'two_stage_high_consistency_threshold',
-                0.6,
+                legacy_consistency_threshold,
             )
             self.two_stage_low_consistency_threshold = getattr(
                 self.config,
                 'two_stage_low_consistency_threshold',
-                0.4,
+                legacy_consistency_threshold,
             )
             # Backward-compatible alias for external code paths that still read the old key.
+            self.two_stage_consistency_threshold = self.two_stage_high_consistency_threshold
             self.two_stage_candidate_pad_seed = getattr(self.config, 'two_stage_candidate_pad_seed', None)
             self.two_stage_high_consistency_topk_padding = getattr(
                 self.config,
@@ -449,6 +453,7 @@ class RayPPOTrainer:
 
             print(f"[TwoStage] Enabled: mode={self.two_stage_mode}, n={self.two_stage_n}, "
                   f"hc_max_candidates={self.two_stage_hc_max_candidates}, lc_max_candidates={self.two_stage_lc_max_candidates}, max_new_tokens={self.two_stage_max_new_tokens}, "
+                  f"fallback={self.two_stage_fallback}, temp={self.two_stage_temperature}, "
                   f"hc_temp={self.two_stage_hc_temperature}, lc_temp={self.two_stage_lc_temperature}, "
                   f"hc_threshold={self.two_stage_high_consistency_threshold}, "
                 f"lc_threshold={self.two_stage_low_consistency_threshold}, top_p={self.two_stage_top_p}, "
@@ -1144,16 +1149,16 @@ class RayPPOTrainer:
         non_majority_sample_count = non_majority_original_count
         sampled_rows = original_rows
 
-        # metrics["train/two_stage_high_consistency_advantage_group_count"] = float(affected_group_count)
-        # metrics["train/two_stage_high_consistency_advantage_sample_target"] = 0.0
-        # metrics["train/two_stage_high_consistency_majority_sample_count"] = float(majority_sample_count)
-        # metrics["train/two_stage_high_consistency_non_majority_original_count"] = float(non_majority_original_count)
-        # metrics["train/two_stage_high_consistency_non_majority_sample_count"] = float(non_majority_sample_count)
-        # metrics["train/two_stage_advantage_sample_with_replacement_count"] = 0.0
-        # metrics["train/two_stage_advantage_sample_expansion_ratio"] = (
-        #     float(sampled_rows) / float(max(1, original_rows))
-        # )
-        # metrics["train/two_stage_advantage_sample_with_replacement_ratio"] = 0.0
+        metrics["train/two_stage_high_consistency_advantage_group_count"] = float(affected_group_count)
+        metrics["train/two_stage_high_consistency_advantage_sample_target"] = 0.0
+        metrics["train/two_stage_high_consistency_majority_sample_count"] = float(majority_sample_count)
+        metrics["train/two_stage_high_consistency_non_majority_original_count"] = float(non_majority_original_count)
+        metrics["train/two_stage_high_consistency_non_majority_sample_count"] = float(non_majority_sample_count)
+        metrics["train/two_stage_advantage_sample_with_replacement_count"] = 0.0
+        metrics["train/two_stage_advantage_sample_expansion_ratio"] = (
+            float(sampled_rows) / float(max(1, original_rows))
+        )
+        metrics["train/two_stage_advantage_sample_with_replacement_ratio"] = 0.0
 
     def _run_two_stage_verification(self, batch: DataProto, metrics: dict) -> list:
         """Run two-stage self-verification on the current batch.
@@ -1183,7 +1188,7 @@ class RayPPOTrainer:
             classify_consistency_bucket,
             construct_verification_dataproto,
             decode_verification_outputs,
-            # pad_high_consistency_candidates_to_topk,
+            pad_high_consistency_candidates_to_topk,
             select_final_pseudo_labels,
         )
         from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
@@ -1241,30 +1246,30 @@ class RayPPOTrainer:
         pad_seed = self.two_stage_candidate_pad_seed
         if pad_seed is not None:
             pad_seed = int(pad_seed) + int(getattr(self, "global_steps", 0))
-        # if self.two_stage_high_consistency_topk_padding:
-        #     pad_stats = pad_high_consistency_candidates_to_topk(
-        #         prompt_groups=prompt_groups,
-        #         max_candidates=self.two_stage_hc_max_candidates,
-        #         high_consistency_threshold=self.two_stage_high_consistency_threshold,
-        #         low_consistency_threshold=self.two_stage_low_consistency_threshold,
-        #         seed=pad_seed,
-        #     )
-        # else:
-        pad_stats = {
-            "high_consistency_group_count": high_group_count,
-            # "padded_group_count": 0,
-            # "padded_candidate_count": 0,
-        }
+        if self.two_stage_high_consistency_topk_padding:
+            pad_stats = pad_high_consistency_candidates_to_topk(
+                prompt_groups=prompt_groups,
+                max_candidates=self.two_stage_hc_max_candidates,
+                high_consistency_threshold=self.two_stage_high_consistency_threshold,
+                low_consistency_threshold=self.two_stage_low_consistency_threshold,
+                seed=pad_seed,
+            )
+        else:
+            pad_stats = {
+                "high_consistency_group_count": high_group_count,
+                "padded_group_count": 0,
+                "padded_candidate_count": 0,
+            }
 
         groups_to_verify = prompt_groups
 
-        # metrics["train/two_stage_hc_topk_padding_enabled"] = (
-        #     1.0 if self.two_stage_high_consistency_topk_padding else 0.0
-        # )
+        metrics["train/two_stage_hc_topk_padding_enabled"] = (
+            1.0 if self.two_stage_high_consistency_topk_padding else 0.0
+        )
         metrics["train/two_stage_trigger_rate"] = 1.0 if prompt_groups else 0.0
         metrics["train/two_stage_hc_group_count"] = float(pad_stats["high_consistency_group_count"])
-        # metrics["train/two_stage_hc_padded_group_count"] = float(pad_stats["padded_group_count"])
-        # metrics["train/two_stage_hc_padded_candidate_count"] = float(pad_stats["padded_candidate_count"])
+        metrics["train/two_stage_hc_padded_group_count"] = float(pad_stats["padded_group_count"])
+        metrics["train/two_stage_hc_padded_candidate_count"] = float(pad_stats["padded_candidate_count"])
         avg_majority_rate = sum(g.get("majority_rate", 0.0) for g in prompt_groups) / len(prompt_groups) if prompt_groups else 0.0
         metrics["train/two_stage_majority_rate_mean"] = avg_majority_rate
 
@@ -1329,9 +1334,9 @@ class RayPPOTrainer:
         
         metrics["train/two_stage_hc_verify_count"] = len(hc_indices)
         metrics["train/two_stage_lc_verify_count"] = len(lc_indices)
-        metrics["train/two_stage_mid_count"] = len(mid_indices)
-        # metrics["train/two_stage_hc_temperature"] = self.two_stage_hc_temperature
-        # metrics["train/two_stage_lc_temperature"] = self.two_stage_lc_temperature
+        metrics["train/two_stage_mid_verify_count"] = len(mid_indices)
+        metrics["train/two_stage_hc_temperature"] = self.two_stage_hc_temperature
+        metrics["train/two_stage_lc_temperature"] = self.two_stage_lc_temperature
 
         # Calculate target chunk token capacity
         max_prompt_len = self.config.data.max_prompt_length * 2
@@ -1425,7 +1430,6 @@ class RayPPOTrainer:
             consistency_route_by_group=group_consistency_routes,
             low_consistency_strategy="majority",
             fallback_mode=self.two_stage_fallback_mode,
-            verification_total_n=self.two_stage_n,
         )
 
         from verl.utils.reward_score.ttrl.two_stage_utils import parse_verification_result
@@ -1534,6 +1538,7 @@ class RayPPOTrainer:
                             elif not is_pseudo_correct and is_maj_correct:
                                 flip_incorrect += 1
 
+            metrics["train/two_stage_filtered_ratio"] = success_filter_count / len(groups_to_verify)
             metrics["train/two_stage_high_consistency_label_accuracy"] = route_a_correct / max(1, route_a_count)
             metrics["train/two_stage_mid_consistency_label_accuracy"] = route_m_correct / max(1, route_m_count)
             metrics["train/two_stage_low_consistency_first_stage_label_accuracy"] = (
@@ -1555,10 +1560,16 @@ class RayPPOTrainer:
             metrics["train/two_stage_updated_label_accuracy"] = route_updated_correct / max(1, route_updated_count)
             metrics["train/two_stage_updated_group_count"] = float(route_updated_count)
 
+            # New Metrics 1 & 2:
+            metrics["train/two_stage_flip_rate"] = route_b_flip_count / max(1, route_b_count)
+            metrics["train/two_stage_net_correction_gain"] = float(flip_correct - flip_incorrect)
+            
+
             
             route_b2_count = sum(1 for r in verified_routes if r == "B2")
             metrics["train/two_stage_noise_mask_rate"] = route_b2_count / len(groups_to_verify)
         else:
+            metrics["train/two_stage_filtered_ratio"] = 0.0
             metrics["train/two_stage_high_consistency_label_accuracy"] = 0.0
             metrics["train/two_stage_mid_consistency_label_accuracy"] = 0.0
             metrics["train/two_stage_low_consistency_first_stage_label_accuracy"] = 0.0
@@ -1568,7 +1579,9 @@ class RayPPOTrainer:
             metrics["train/two_stage_low_consistency_true_set_coverage"] = 0.0
             metrics["train/two_stage_updated_label_accuracy"] = 0.0
             metrics["train/two_stage_updated_group_count"] = 0.0
+            metrics["train/two_stage_flip_rate"] = 0.0
 
+            metrics["train/two_stage_net_correction_gain"] = 0.0
             metrics["train/two_stage_noise_mask_rate"] = 0.0
 
         # Log verification-specific metrics
@@ -1688,14 +1701,26 @@ class RayPPOTrainer:
                     
                     # Initialize GT metrics to 0 in case Verification is not triggered
                     metrics.update({
+                        "train/tp_rate": 0.0,
+                        "train/tn_rate": 0.0,
+                        "train/fp_rate": 0.0,
+                        "train/fn_rate": 0.0,
                         "train/gt_tp_rate": 0.0,
                         "train/gt_tn_rate": 0.0,
                         "train/gt_fp_rate": 0.0,
                         "train/gt_fn_rate": 0.0,
                         "train/test_minority_zeroed_ratio": 0.0,
                         "train/test_minority_low_consistency_count": 0.0,
-                        # "train/two_stage_hc_topk_padding_enabled": 0.0,
+                        "train/two_stage_hc_topk_padding_enabled": 0.0,
                         "train/two_stage_advantage_sampling_enabled": 0.0,
+                        "train/two_stage_high_consistency_advantage_group_count": 0.0,
+                        "train/two_stage_high_consistency_advantage_sample_target": 0.0,
+                        "train/two_stage_high_consistency_majority_sample_count": 0.0,
+                        "train/two_stage_high_consistency_non_majority_original_count": 0.0,
+                        "train/two_stage_high_consistency_non_majority_sample_count": 0.0,
+                        "train/two_stage_advantage_sample_with_replacement_count": 0.0,
+                        "train/two_stage_advantage_sample_expansion_ratio": 0.0,
+                        "train/two_stage_advantage_sample_with_replacement_ratio": 0.0,
                         "train/two_stage_high_consistency_label_accuracy": 0.0,
                         "train/two_stage_mid_consistency_label_accuracy": 0.0,
                         "train/two_stage_low_consistency_first_stage_label_accuracy": 0.0,
@@ -1814,8 +1839,10 @@ class RayPPOTrainer:
                                             # Fallback to raw if extraction fails (might already be raw)
                                             gt_extracted = gt_str
                                         
-                                        # Final comparison using math_equal
-                                        is_correct = math_equal(cand_str, gt_extracted)
+                                        # Isolate pathological symbolic expressions.
+                                        is_correct = math_equal(
+                                            cand_str, gt_extracted, timeout=True
+                                        )
                                         
                                     gt_correct_scores.append(is_correct)
 
@@ -1858,10 +1885,11 @@ class RayPPOTrainer:
                                 # dynamic_lambda = consistency_per_sample
                                 dynamic_lambda = consistency_weights.unsqueeze(-1)
                                 advantages = advantages * dynamic_lambda
+                                batch_second.batch["advantages"] = advantages
+                                batch_second.batch["returns"] = returns
+                                batch_second.meta_info["lambda_second_applied"] = 1.0 # Global scaling is removed
                                 # Store per-sample consistency for downstream logging
                                 batch_second.non_tensor_batch["consistency_rate"] = per_sample_consistency
-                                # Completely skip Stage 2 policy update (Verification is only used for diagnostics)
-                                batch_second = None
 
                     batch.batch["response_mask"] = compute_response_mask(batch)
                     # balance the number of valid tokens on each dp rank.
@@ -1993,6 +2021,7 @@ class RayPPOTrainer:
                             "c_max": getattr(self.config.algorithm, "c_max", 2.0),
                             "div_sc_threshold": getattr(self.config.algorithm, "div_sc_threshold", 0.3),
                             "epsilon": getattr(self.config.algorithm, "epsilon", 1e-6),
+                            "length_max": getattr(self.config.data, "max_response_length", 4096)
                         }
 
                         batch = compute_advantage(
@@ -2121,21 +2150,21 @@ class RayPPOTrainer:
                             # Training Pass@K (pseudo-label based)
                             from math import comb as math_comb
                             uids = batch.non_tensor_batch["uid"]
-                            # Use binary accuracy instead of reward sum to avoid KL/penalty interference
-                            acc_tensor = batch.batch["acc"].cpu()
-                            unique_uids = list(dict.fromkeys(uids))
+                            scores_sum = batch.batch["token_level_scores"].sum(dim=-1).cpu()
+                            unique_uids = list(dict.fromkeys(uids))  # preserve order, deduplicate
 
                             for k_val in [1, 4, 16]:
                                 pass_at_k_list = []
                                 for uid in unique_uids:
                                     group_mask = np.array([u == uid for u in uids])
-                                    group_acc = acc_tensor[group_mask]
-                                    n = len(group_acc)
-                                    c = int(group_acc.sum().item())
+                                    group_scores = scores_sum[group_mask]
+                                    n = len(group_scores)
+                                    c = int((group_scores > 0).sum().item())
                                     if n >= k_val and math_comb(n, k_val) > 0:
                                         p = 1.0 - math_comb(n - c, k_val) / math_comb(n, k_val)
-                                        pass_at_k_list.append(p)
-                                    # if n < k_val, we don't append to avoid biased estimation
+                                    else:
+                                        p = float(c > 0)
+                                    pass_at_k_list.append(p)
                                 if pass_at_k_list:
                                     metrics[f"train/pass@{k_val}"] = float(np.mean(pass_at_k_list))
 
@@ -2151,7 +2180,9 @@ class RayPPOTrainer:
                                         c = int((group_oat == 0).sum())
                                         if n >= k_val and math_comb(n, k_val) > 0:
                                             p = 1.0 - math_comb(n - c, k_val) / math_comb(n, k_val)
-                                            oracle_pass_list.append(p)
+                                        else:
+                                            p = float(c > 0)
+                                        oracle_pass_list.append(p)
                                     if oracle_pass_list:
                                         metrics[f"train/pass@{k_val}_oracle"] = float(np.mean(oracle_pass_list))
 

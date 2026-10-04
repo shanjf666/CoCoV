@@ -68,12 +68,32 @@ def run_ppo(config) -> None:
     # isolation, will solve in the future
     os.environ["ENSURE_CUDA_VISIBLE_DEVICES"] = os.environ.get("CUDA_VISIBLE_DEVICES", "")
     if not ray.is_initialized():
+        ray_env_vars = {
+            "TOKENIZERS_PARALLELISM": "false",
+            "NCCL_DEBUG": "WARN",
+            "VLLM_LOGGING_LEVEL": "WARN",
+        }
+        for env_name in (
+            "NCCL_P2P_DISABLE",
+            "NCCL_P2P_LEVEL",
+            "NCCL_SHM_DISABLE",
+            "NCCL_IB_DISABLE",
+            "NCCL_CUMEM_ENABLE",
+            "NCCL_CUMEM_HOST_ENABLE",
+            "OMP_NUM_THREADS",
+            "OMP_THREAD_LIMIT",
+            "MKL_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "BLIS_NUM_THREADS",
+            "VECLIB_MAXIMUM_THREADS",
+            "RAYON_NUM_THREADS",
+        ):
+            if env_name in os.environ:
+                ray_env_vars[env_name] = os.environ[env_name]
         # this is for local ray cluster
-        ray.init(
-            runtime_env={
-                "env_vars": {"TOKENIZERS_PARALLELISM": "true", "NCCL_DEBUG": "WARN", "VLLM_LOGGING_LEVEL": "WARN"}
-            }
-        )
+        ray_init_config = config.get("ray_init", {})
+        ray.init(runtime_env={"env_vars": ray_env_vars}, num_cpus=ray_init_config.get("num_cpus", None))
 
     runner = TaskRunner.remote()
     ray.get(runner.run.remote(config))
@@ -178,10 +198,22 @@ class TaskRunner:
             from verl.workers.reward_manager import TTRLRewardManager
 
             reward_manager_cls = TTRLRewardManager
+        elif reward_manager_name == "semantic_ttrl":
+            from verl.workers.reward_manager import SemanticTTRLRewardManager
+        
+            reward_manager_cls = SemanticTTRLRewardManager
+        elif reward_manager_name == "diversity_ttrl":
+            from verl.workers.reward_manager import DiversityTTRLRewardManager
+
+            reward_manager_cls = DiversityTTRLRewardManager
         elif reward_manager_name == "truelabel_ttrl":
             from verl.workers.reward_manager import TrueLabelTTRLRewardManager
 
             reward_manager_cls = TrueLabelTTRLRewardManager
+        elif reward_manager_name == "delta_passk_ttrl":
+            from verl.workers.reward_manager import DeltaPasskRewardManager
+
+            reward_manager_cls = DeltaPasskRewardManager
         else:
             raise NotImplementedError
 
@@ -196,7 +228,7 @@ class TaskRunner:
         )
 
         # Note that we always use function-based RM for validation
-        if reward_manager_name in ["ttrl", "truelabel_ttrl"]:
+        if reward_manager_name in ["ttrl", "semantic_ttrl", "diversity_ttrl", "truelabel_ttrl", "delta_passk_ttrl"]:
             val_reward_kwargs = dict(reward_kwargs)  # Copy training parameters
             val_reward_kwargs["mode"] = "eval"       # Override to eval mode
             val_reward_fn = reward_manager_cls(

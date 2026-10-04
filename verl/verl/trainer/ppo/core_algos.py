@@ -358,6 +358,8 @@ def compute_pass_grpo_penalized_advantage(
     lam_div = diversity_density_config.get("lam_div", 0.2)
     c_max = diversity_density_config.get("c_max", 2.0)
     div_sc_threshold = diversity_density_config.get("div_sc_threshold", 0.3)
+    length_max = diversity_density_config.get("length_max", 4096)
+    mode = diversity_density_config.get("mode", "dynamic")
     with torch.no_grad():
         prompt_to_samples = defaultdict(list)
         prompt_to_answers = defaultdict(list)
@@ -424,8 +426,10 @@ def compute_pass_grpo_penalized_advantage(
                 var_l = sum((x - mu_l)**2 for x in correct_lengths) / len(correct_lengths)
                 sigma_l = np.sqrt(var_l)
                 
-
-                current_lam_div = lam_div
+                if mode == "dynamic":
+                    current_lam_div = (a_pos) / (c_max + 1e-10) if a_pos > 0 else lam_div
+                elif mode == "static":
+                    current_lam_div = lam_div
                 for local_i, global_i in enumerate(sample_indices):
                     if answers[local_i] == 0:
                         l_i = int(actual_lengths_cpu[global_i])

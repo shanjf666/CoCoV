@@ -220,6 +220,7 @@ two_stage_lc_temperature: 0.6                  # Verification temperature for lo
 two_stage_hc_max_candidates: 5                 # Max candidates for high-consistency samples
 two_stage_lc_max_candidates: 10                # Max candidates for low-consistency samples
 two_stage_candidate_pad_seed: null             # RNG seed for candidate padding
+two_stage_high_consistency_topk_padding: false # Pad high-consistency candidates across prompts
 two_stage_fallback: 'majority'                 # Fallback when all verify False: 'majority' or 'penalize'
 two_stage_fallback_mode: 'no_update_both'      # Training mask for fallbacks: 'no_update_second' or 'no_update_both'
 

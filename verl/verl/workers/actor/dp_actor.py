@@ -288,7 +288,7 @@ class DataParallelPPOActor(BasePPOActor):
         stage2_hc_pg_loss_token_sum = 0.0
         stage2_hc_token_count = 0.0
         stage2_hc_sample_count = 0.0
-
+        stage2_hc_pg_loss_token_sum_pre_lambda = 0.0
 
         def _compute_seq_pg_token_stats(
             old_log_prob_t,
@@ -347,8 +347,10 @@ class DataParallelPPOActor(BasePPOActor):
         # Stage 2 Setup: Group by UID and split evenly across mini-batches
         # ==========================================================
         verification_mini_batches = [[] for _ in range(max(1, num_mini_batches))]
+        lambda_second = self.config.get("lambda_second", 0.5)
 
         if data_second is not None:
+            lambda_second_applied = float(data_second.meta_info.get("lambda_second_applied", 1.0))
             # Group Stage 2 samples by UID (same prompt & candidate)
             uids = data_second.non_tensor_batch.get("uid", None)
             if uids is not None:
@@ -365,6 +367,8 @@ class DataParallelPPOActor(BasePPOActor):
                 # Distribute groups evenly into verification_mini_batches
                 for i, group in enumerate(verification_groups):
                     verification_mini_batches[i % max(1, num_mini_batches)].append(group)
+        else:
+            lambda_second_applied = 1.0
 
         metrics = {}
         for epoch in range(self.config.ppo_epochs):
@@ -572,6 +576,19 @@ class DataParallelPPOActor(BasePPOActor):
                                     stage2_hc_token_count += seq_token_counts_s[hc_mask_s].sum().detach().item()
                                     stage2_hc_sample_count += hc_mask_s.sum().detach().item()
 
+                                    if abs(lambda_second_applied) > 1e-8:
+                                        seq_token_sums_s_pre_lambda, _ = _compute_seq_pg_token_stats(
+                                            old_log_prob_t=mb_s["old_log_probs"],
+                                            log_prob_t=log_prob_s,
+                                            advantages_t=mb_s["advantages"] / lambda_second_applied,
+                                            response_mask_t=response_mask_s,
+                                            cliprange_t=self.config.clip_ratio,
+                                            cliprange_low_t=self.config.get("clip_ratio_low", self.config.clip_ratio),
+                                            cliprange_high_t=self.config.get("clip_ratio_high", self.config.clip_ratio),
+                                            clip_ratio_c_t=self.config.get("clip_ratio_c", 3.0),
+                                        )
+                                        stage2_hc_pg_loss_token_sum_pre_lambda += seq_token_sums_s_pre_lambda[hc_mask_s].sum().detach().item()
+                        
                         if is_dummy:
                             loss_s = pg_loss_s * 0.0
                         else:
@@ -604,6 +621,11 @@ class DataParallelPPOActor(BasePPOActor):
             if abs(stage1_hc_pg_loss_token_sum) > 1e-8
             else 0.0
         )
+        stage2_to_stage1_hc_abs_ratio_pre_lambda = (
+            abs(stage2_hc_pg_loss_token_sum_pre_lambda) / max(abs(stage1_hc_pg_loss_token_sum), 1e-8)
+            if stage1_hc_token_count > 0
+            else 0.0
+        )
 
         append_to_dict(
             metrics,
@@ -618,6 +640,9 @@ class DataParallelPPOActor(BasePPOActor):
                 "actor/high_consistency_stage2_sample_count": float(stage2_hc_sample_count),
                 "actor/high_consistency_stage2_to_stage1_pg_loss_abs_sum_ratio": float(stage2_to_stage1_hc_abs_ratio),
                 "actor/high_consistency_stage2_to_stage1_pg_loss_signed_sum_ratio": float(stage2_to_stage1_hc_signed_ratio),
+                "actor/high_consistency_stage2_pg_loss_token_sum_pre_lambda": float(stage2_hc_pg_loss_token_sum_pre_lambda),
+                "actor/high_consistency_stage2_to_stage1_pg_loss_abs_sum_ratio_pre_lambda": float(stage2_to_stage1_hc_abs_ratio_pre_lambda),
+                "actor/high_consistency_lambda_second_applied": float(lambda_second_applied),
             },
         )
 

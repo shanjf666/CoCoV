@@ -540,7 +540,6 @@ def select_final_pseudo_labels(
     consistency_route_by_group: Optional[Dict[int, str]] = None,
     low_consistency_strategy: str = "majority",
     fallback_mode: str = "no_update_both",
-    verification_total_n: Optional[int] = None,
 ) -> Tuple[List[str], List[float], List[bool], List[str]]:
     """Resolve the final pseudo-labels and decide Stage2 participation.
 
@@ -559,7 +558,6 @@ def select_final_pseudo_labels(
             (group_idx -> "high"/"low"/"middle").
         low_consistency_strategy: "true" or "majority" selection strategy for low-consistency groups.
         fallback_mode: "no_update_second" or "no_update_both" for low-consistency failures.
-        verification_total_n: Optional total verification budget per candidate.
 
     Returns:
         Tuple of:
@@ -627,10 +625,7 @@ def select_final_pseudo_labels(
         true_set_candidates = [
             (ans, info["true_count"], info["frequency"])
             for ans, info in candidate_stats.items()
-            if info["true_count"] > (
-                verification_total_n if verification_total_n is not None and verification_total_n > 0
-                else (info["true_count"] + info["false_count"])
-            ) / 2
+            if info["true_count"] > info["false_count"]
         ]
 
         if true_set_candidates:
@@ -744,6 +739,10 @@ def compute_proxy_cm_reward(
             fp_count += 1
             
     metrics = {
+        "tp_rate": tp_count / total if total > 0 else 0.0,
+        "tn_rate": tn_count / total if total > 0 else 0.0,
+        "fp_rate": fp_count / total if total > 0 else 0.0,
+        "fn_rate": fn_count / total if total > 0 else 0.0,
         "format_error_rate": format_error_count / total if total > 0 else 0.0,
         "strictness_index": (fn_count + tn_count) / (fp_count + tp_count) if (fp_count + tp_count) > 0 else 0.0,
         "reward_mean": sum(rewards) / total if total > 0 else 0.0,
