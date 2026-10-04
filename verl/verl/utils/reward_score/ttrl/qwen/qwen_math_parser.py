@@ -638,6 +638,11 @@ def math_equal(
     1. numerical equal: both can convert to float and are equal
     2. symbolic equal: both can convert to sympy expression and are equal
     """
+    def _symbolic_equal(a, b):
+        if timeout:
+            return call_with_timeout(symbolic_equal_process, a, b)
+        return symbolic_equal(a, b)
+
     # print("Judge:", prediction, reference)
     if prediction is None or reference is None:
         return False
@@ -713,7 +718,11 @@ def math_equal(
             if all(
                 [
                     math_equal(
-                        pred_parts[i], ref_parts[i], include_percentage, is_close
+                        pred_parts[i],
+                        ref_parts[i],
+                        include_percentage,
+                        is_close,
+                        timeout,
                     )
                     for i in range(len(pred_parts))
                 ]
@@ -763,6 +772,7 @@ def math_equal(
                                 ref_parts[i],
                                 include_percentage,
                                 is_close,
+                                timeout,
                             )
                             for i in range(len(pred_parts))
                         ]
@@ -783,7 +793,7 @@ def math_equal(
         pred = f"{pred[0].strip()} - ({pred[1].strip()})"
         ref = reference.split("=")
         ref = f"{ref[0].strip()} - ({ref[1].strip()})"
-        if symbolic_equal(pred, ref) or symbolic_equal(f"-({pred})", ref):
+        if _symbolic_equal(pred, ref) or _symbolic_equal(f"-({pred})", ref):
             return True
     elif (
         prediction.count("=") == 1
@@ -791,7 +801,11 @@ def math_equal(
         and "=" not in reference
     ):
         if math_equal(
-            prediction.split("=")[1], reference, include_percentage, is_close
+            prediction.split("=")[1],
+            reference,
+            include_percentage,
+            is_close,
+            timeout,
         ):
             return True
     elif (
@@ -800,17 +814,17 @@ def math_equal(
         and "=" not in prediction
     ):
         if math_equal(
-            prediction, reference.split("=")[1], include_percentage, is_close
+            prediction,
+            reference.split("=")[1],
+            include_percentage,
+            is_close,
+            timeout,
         ):
             return True
 
     # symbolic equal with sympy
-    if timeout:
-        if call_with_timeout(symbolic_equal_process, prediction, reference):
-            return True
-    else:
-        if symbolic_equal(prediction, reference):
-            return True
+    if _symbolic_equal(prediction, reference):
+        return True
 
     return False
 
@@ -890,12 +904,22 @@ def call_with_timeout(func, *args, timeout=3, **kwargs):
     output_queue = multiprocessing.Queue()
     process_args = args + (output_queue,)
     process = multiprocessing.Process(target=func, args=process_args, kwargs=kwargs)
-    process.start()
-    process.join(timeout)
-
-    if process.is_alive():
-        process.terminate()
-        process.join()
-        return False
-
-    return output_queue.get()
+    try:
+        process.start()
+        process.join(timeout)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+            return False
+        if process.exitcode != 0:
+            return False
+        try:
+            return output_queue.get(timeout=0.2)
+        except Exception:
+            return False
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join()
+        output_queue.close()
+        output_queue.join_thread()

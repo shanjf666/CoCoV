@@ -220,6 +220,33 @@ Validation is automatically run on AIME-TTT, MATH-TTT, AMC-TTT, AIME25-TTT, and 
 
 ---
 
+## Evaluation
+
+Standalone checkpoint evaluation (32 samples per prompt, plus seeded 16-of-32 pass@1 / pass@16):
+
+```bash
+cd verl
+
+# Single checkpoint
+MODEL_PATH=/path/to/checkpoint bash eval.sh
+
+# Optional: conda env, GPU layout, datasets
+CONDA_ENV_NAME=ttrl \
+CUDA_VISIBLE_DEVICES=0,1,2,3 NUM_GPUS=4 \
+DATASETS="AIME-TTT,MATH-TTT,AIME25,AMC-TTT,GPQA-TTT,DAPO-TTT" \
+MODEL_PATH=/path/to/checkpoint bash eval.sh
+```
+
+Or call the inner script directly:
+
+```bash
+bash test_three_datasets.sh --model_path /path/to/checkpoint --backbone Qwen3-4B-Base
+```
+
+Results are written to `verl/eval_results/` (gitignored). Verifier parallelism is controlled by `TTRL_VERIFY_*` environment variables.
+
+---
+
 ## Acknowledgements
 
 Built on top of:

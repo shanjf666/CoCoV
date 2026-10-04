@@ -25,6 +25,10 @@ import torch
 from verl import DataProto
 
 
+METRIC_SUBSAMPLE_SEEDS = (50, 100, 150, 200)
+METRIC_SUBSAMPLE_SIZE = 16
+
+
 def reduce_metrics(metrics: Dict[str, List[Any]]) -> Dict[str, Any]:
     for key, val in metrics.items():
         metrics[key] = np.mean(val)
@@ -188,6 +192,62 @@ def calc_maj_val(data: list[dict[str, Any]], vote_key: str, val_key: str) -> flo
     return maj_val
 
 
+def compute_seeded_subsample_metrics(
+    prompt2var2vals: dict[str, dict[str, list[Any]]],
+    var_name: str,
+    subset_size: int = METRIC_SUBSAMPLE_SIZE,
+    seeds: tuple[int, ...] = METRIC_SUBSAMPLE_SEEDS,
+) -> dict[str, float]:
+    """Compute deterministic pass metrics by sampling without replacement.
+
+    Each seed owns one RNG that is advanced across prompts. For every prompt it
+    selects ``subset_size`` responses from the full generated response set.
+    pass@1 is the mean accuracy of the selected responses, while pass@16 is 1
+    when at least one selected response is correct (equivalent to max accuracy
+    for binary correctness scores).
+    """
+    per_seed_pass1 = []
+    per_seed_pass16 = []
+    metrics = {}
+
+    # Sorting makes the seeded result independent of input dictionary insertion
+    # order while the RNG still selects a different subset for every prompt.
+    prompts = sorted(prompt2var2vals)
+    for metric_seed in seeds:
+        rng = np.random.default_rng(metric_seed)
+        prompt_pass1 = []
+        prompt_pass16 = []
+
+        for prompt in prompts:
+            var_vals = prompt2var2vals[prompt].get(var_name)
+            if not var_vals or isinstance(var_vals[0], str) or len(var_vals) < subset_size:
+                continue
+
+            values = np.asarray(var_vals, dtype=np.float64)
+            selected_indices = rng.choice(len(values), size=subset_size, replace=False)
+            selected_values = values[selected_indices]
+            prompt_pass1.append(float(np.mean(selected_values)))
+            prompt_pass16.append(float(np.max(selected_values)))
+
+        if not prompt_pass1:
+            continue
+
+        seed_pass1 = float(np.mean(prompt_pass1))
+        seed_pass16 = float(np.mean(prompt_pass16))
+        metrics[f"seeded_pass@1/seed_{metric_seed}"] = seed_pass1
+        metrics[f"seeded_pass@{subset_size}/seed_{metric_seed}"] = seed_pass16
+        per_seed_pass1.append(seed_pass1)
+        per_seed_pass16.append(seed_pass16)
+
+    if per_seed_pass1:
+        metrics["seeded_pass@1/mean"] = float(np.mean(per_seed_pass1))
+        metrics["seeded_pass@1/std"] = float(np.std(per_seed_pass1))
+        metrics[f"seeded_pass@{subset_size}/mean"] = float(np.mean(per_seed_pass16))
+        metrics[f"seeded_pass@{subset_size}/std"] = float(np.std(per_seed_pass16))
+
+    return metrics
+
+
 def process_validation_metrics(
     data_sources: list[str], sample_inputs: list[str], infos_dict: dict[str, list[Any]], seed: int = 42
 ) -> dict[str, dict[str, dict[str, float]]]:
@@ -261,5 +321,20 @@ def process_validation_metrics(
         for var_name, metric2prompt_vals in var2metric2prompt_vals.items():
             for metric_name, prompt_vals in metric2prompt_vals.items():
                 data_src2var2metric2val[data_source][var_name][metric_name] = np.mean(prompt_vals)
+
+    # Add the fixed-seed metrics only for the primary correctness score. This
+    # does not seed or alter rollout generation; it only chooses 16 results
+    # from the already generated responses at validation metric time.
+    for data_source, prompt2var2vals in data_src2prompt2var2vals.items():
+        available_vars = {
+            var_name
+            for var2vals in prompt2var2vals.values()
+            for var_name in var2vals
+        }
+        score_var = "acc" if "acc" in available_vars else "reward" if "reward" in available_vars else None
+        if score_var is None:
+            continue
+        seeded_metrics = compute_seeded_subsample_metrics(prompt2var2vals, score_var)
+        data_src2var2metric2val[data_source][score_var].update(seeded_metrics)
 
     return data_src2var2metric2val

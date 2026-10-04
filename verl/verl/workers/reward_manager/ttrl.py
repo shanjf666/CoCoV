@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from verl import DataProto
-from verl.utils.reward_score.ttrl.auto_verify import auto_verify
+from verl.utils.reward_score.ttrl.auto_verify import auto_verify, verify_many
 from verl.utils.reward_score.ttrl.ttt_metrics import (
     post_test_time_train_metrics, test_time_train_metrics)
 from verl.utils.reward_score.ttrl.latex_clean import normalize_latex
@@ -460,6 +460,13 @@ class TTRLRewardManager:
             task_groups = {}
             # Record valid response length for each sample to facilitate reward backfill
             sample_valid_resp_len = {}
+            all_true_rewards = [0.0] * len(data)
+            all_model_answers = [None] * len(data)
+            all_selected_rewards = [0.0] * len(data)
+            all_outputs = [None] * len(data)
+            # Verification is grouped by task, but metric lists must stay in
+            # the original sample order used by data_source_lst/sample_inputs.
+            all_verify_extra_info = {}
 
             for i in range(len(data)):
                 data_item = data[i]
@@ -474,6 +481,7 @@ class TTRLRewardManager:
 
                 prompt_str = self.tokenizer.decode(valid_prompt_idx, skip_special_tokens=False)
                 response_str = self.tokenizer.decode(valid_response_idx, skip_special_tokens=False)
+                all_outputs[i] = response_str
                 ground_truth = data_item.non_tensor_batch["reward_model"]["ground_truth"]
                 data_source = data_item.non_tensor_batch[self.reward_fn_key]
                 extra_info = data_item.non_tensor_batch["extra_info"]
@@ -495,24 +503,91 @@ class TTRLRewardManager:
                 task_groups[task_key]["extra"].append(extra_info)
 
             # Call verification function separately by task and backfill results to corresponding sample positions
+            print(f"[TTRL eval] Verifying {len(data)} ground-truth rewards by task...", flush=True)
             for task_key, group in task_groups.items():
                 rewards, verify_extra_info = auto_verify(task_key, group["outputs"], group["labels"], extra_info=group["extra"])
-                # Aggregate extra information
-                for k, v in verify_extra_info.items():
-                    if isinstance(v, list):
-                        reward_extra_info[k] += v
+                predictions = verify_extra_info.get("pred", [None] * len(rewards))
+                if len(predictions) != len(rewards):
+                    raise ValueError(f"Prediction count {len(predictions)} does not match reward count {len(rewards)}")
+
+                # Backfill both reward and extra metrics by original sample
+                # index. Appending here would reorder mixed tasks (for example
+                # interleaved task groups) and corrupt per-dataset metrics.
+                for key, values in verify_extra_info.items():
+                    if not isinstance(values, list):
+                        continue
+                    if len(values) != len(group["indices"]):
+                        raise ValueError(
+                            f"Extra-info {key!r} count {len(values)} does not "
+                            f"match task-group count {len(group['indices'])}"
+                        )
+                    ordered_values = all_verify_extra_info.setdefault(
+                        key, [None] * len(data)
+                    )
+                    for idx_in_group, sample_idx in enumerate(group["indices"]):
+                        ordered_values[sample_idx] = values[idx_in_group]
+
                 # Backfill reward to corresponding sample's last token position
                 for idx_in_group, sample_idx in enumerate(group["indices"]):
                     valid_len = sample_valid_resp_len[sample_idx]
                     reward_tensor[sample_idx, valid_len - 1] = rewards[idx_in_group]
+                    all_true_rewards[sample_idx] = rewards[idx_in_group]
+                    all_model_answers[sample_idx] = predictions[idx_in_group]
+
+            for key, ordered_values in all_verify_extra_info.items():
+                reward_extra_info[key] = ordered_values
+
+            # In eval mode ``acc`` is the same ground-truth score stored in
+            # reward_tensor. Fail loudly instead of exporting a silently
+            # misaligned JSON if a future mixed-task change breaks ordering.
+            if "acc" in reward_extra_info:
+                tensor_scores = reward_tensor.sum(dim=-1).detach().cpu().numpy()
+                acc_scores = np.asarray(reward_extra_info["acc"], dtype=np.float32)
+                if tensor_scores.shape != acc_scores.shape or not np.allclose(
+                    tensor_scores, acc_scores
+                ):
+                    raise RuntimeError(
+                        "TTRL eval acc/reward ordering mismatch: refusing to "
+                        "export corrupted per-dataset metrics"
+                    )
 
             # Compute TTRL metrics
+            # Batch majority-label verification across prompts. The old path
+            # created a process pool for every 32-sample prompt group.
+            prompt_num = len(data) // self.eval_n_samples
+            selected_task_groups = {}
+            for prompt_i in range(prompt_num):
+                group_start = prompt_i * self.eval_n_samples
+                group_end = group_start + self.eval_n_samples
+                group_answers = all_model_answers[group_start:group_end]
+                selected_label = Counter(group_answers).most_common(1)[0][0] if group_answers else None
+                if selected_label is None:
+                    continue
+
+                data_source = data[group_start].non_tensor_batch[self.reward_fn_key]
+                task_key = self._data_source_to_task(data_source)
+                if task_key not in selected_task_groups:
+                    selected_task_groups[task_key] = {"indices": [], "outputs": [], "labels": []}
+                group = selected_task_groups[task_key]
+                for sample_idx in range(group_start, group_end):
+                    group["indices"].append(sample_idx)
+                    group["outputs"].append(all_outputs[sample_idx])
+                    group["labels"].append(selected_label)
+
+            print(f"[TTRL eval] Verifying {len(data)} majority-label rewards by task...", flush=True)
+            for task_key, group in selected_task_groups.items():
+                selected_rewards = verify_many(task_key, group["outputs"], group["labels"])
+                for idx_in_group, sample_idx in enumerate(group["indices"]):
+                    all_selected_rewards[sample_idx] = selected_rewards[idx_in_group]
+
             all_ttrl_metrics = defaultdict(list)
             prompt_num = len(data) // self.eval_n_samples
             for prompt_i in range(prompt_num):
                 group_pred_outputs_ttrl = []
                 group_labels_ttrl = []
                 group_extra_info_ttrl = []
+                group_start = prompt_i * self.eval_n_samples
+                group_end = group_start + self.eval_n_samples
 
                 task = None
 
@@ -544,7 +619,15 @@ class TTRLRewardManager:
                     group_pred_outputs_ttrl.append(response_str)
                     group_extra_info_ttrl.append(extra_info)
 
-                _, ttrl_metrics, _ = test_time_train_metrics(group_pred_outputs_ttrl, group_labels_ttrl, task=task, extra_info=group_extra_info_ttrl)
+                _, ttrl_metrics, _ = test_time_train_metrics(
+                    group_pred_outputs_ttrl,
+                    group_labels_ttrl,
+                    task=task,
+                    extra_info=group_extra_info_ttrl,
+                    model_answers=all_model_answers[group_start:group_end],
+                    true_rewards=all_true_rewards[group_start:group_end],
+                    selected_rewards=all_selected_rewards[group_start:group_end],
+                )
                 
                 # === Calculate strategy entropy ===
                 current_group_data = data[prompt_i * self.eval_n_samples:(prompt_i + 1) * self.eval_n_samples]
