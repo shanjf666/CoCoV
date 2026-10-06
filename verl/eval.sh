@@ -116,7 +116,7 @@ for MODEL in "${MODELS[@]}"; do
     EXTRA_ARGS+=(--datasets "$DATASETS")
   fi
 
-  if "$SCRIPT" \
+  if bash "$SCRIPT" \
       --model_path "$MODEL" \
       "${EXTRA_ARGS[@]}" \
       2>&1 | tee "$LOG_FILE"; then
